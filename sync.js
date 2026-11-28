@@ -82,7 +82,8 @@
         done += n;
         if (k === tk) today = n;
       });
-      var site = (window.SITE && window.SITE.dataPath && window.SITE.id) || "dental";
+      var site =
+        (window.SITE && window.SITE.dataPath && window.SITE.id) || "dental";
       _db
         .ref("users/__admin_index/" + _userId + "/x/" + site)
         .update({ ts: ts, done: done, today: today, td: tk })
@@ -301,7 +302,12 @@
       }
       var nowId = localStorage.getItem("dental_cur_user");
       if (nowId && _userId && nowId !== _userId) {
-        console.warn("[Sync] 身份不一致,略過 " + where + ":", _userId, "→", nowId);
+        console.warn(
+          "[Sync] 身份不一致,略過 " + where + ":",
+          _userId,
+          "→",
+          nowId,
+        );
         return true;
       }
     } catch (e) {}
@@ -363,6 +369,12 @@
       if (remote[sk] === undefined || remote[sk] === null) return;
       m[sk] = rk[sk] || base;
     });
+    // v718:這次問過、但雲端根本沒有的項目 (沒設過的偏好、空的考試紀錄…) 記成 0。
+    //   以前不記 → 每次別台推任何東西,這台都把十幾個不存在的項目 (加舊路徑) 再問一遍。
+    //   之後雲端有人寫了它,_kts 會大於 0,照樣抓得到。
+    (remote._asked || []).forEach(function (sk) {
+      if (SYNC_KEYS.indexOf(sk) >= 0 && !(sk in m)) m[sk] = 0;
+    });
     try {
       localStorage.setItem(_userId + "__kts", JSON.stringify(m));
     } catch (e) {}
@@ -376,10 +388,242 @@
         localStorage.setItem(_userId + "__ts", String(ts));
     } catch (e) {}
   }
+  // ═══ v718:做題進度 (wrongbook_state) 兩台裝置不互蓋 ═══
+  //   使用者回報 (2026-11-26):「手機和平板之間已完成的題目進度沒有同步」。
+  //   做題進度是「整包」推上去的:只要這台在還沒拿到別台最新進度的時候推了一次,
+  //   別台的進度就從雲端消失 (別台自己還留著,要等它下次開站才補得回來)。
+  //   三道保險:
+  //     a. 推之前先看雲端的 _kts/wrongbook_state (一個數字);別台改過 → 抓下來逐題合併再推。
+  //     b. 拉回來的做題進度一律逐題合併 (每題比 updatedAt),不再因為「本機時間比較新」整包丟掉。
+  //     c. 雲端變了、但這台時間比較新所以不拉整包時,至少把做題進度對一次。
+  //   順便修兩個流量問題 (同一支測試量出來的):
+  //     d. pushOne 也蓋 _kts —— 以前沒蓋,對面每次都判成「不知道是誰變了」→ 19 個項目全抓 (含整本筆記)。
+  //     e. 本機的做題進度跟雲端一模一樣時不要再推 —— 以前兩台都開著會互相對推停不下來。
+  //   回歸測試:07_共用版/tests/check_two_device_sync.js (兩個瀏覽器身分 + 假雲端)
+  var _ownTs = {}; // 這台「自己寫上去的」或「已經拉回來對過的」雲端 _ts → 監聽收到別的值 = 別台剛推了東西
+  var _ownTsList = [];
+  function _noteOwnTs(ts) {
+    if (!ts || _ownTs[ts]) return;
+    _ownTs[ts] = 1;
+    _ownTsList.push(ts);
+    if (_ownTsList.length > 80) delete _ownTs[_ownTsList.shift()];
+  }
+  var _cloudWbStr = null; // 這台所知「雲端現在的做題進度」(剛拉回來的、或剛推成功的)
+  var _cloudWbCanon = null;
+  function _noteCloudWb(str) {
+    if (typeof str !== "string") return;
+    _cloudWbStr = str;
+    _cloudWbCanon = null;
+  }
+  function _wbParse(s) {
+    var v = s;
+    for (var i = 0; i < 2 && typeof v === "string"; i++) {
+      try {
+        v = JSON.parse(v);
+      } catch (e) {
+        return null;
+      }
+    }
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  }
+  // 內容一樣、只是題目順序不同也要算「一樣」(每台合併出來的順序不同)
+  function _wbCanon(str) {
+    var o = _wbParse(str);
+    if (!o) return null;
+    try {
+      return JSON.stringify(
+        Object.keys(o)
+          .sort()
+          .map(function (qid) {
+            var s = o[qid] || {};
+            return [
+              qid,
+              Object.keys(s)
+                .sort()
+                .map(function (k) {
+                  return [k, s[k]];
+                }),
+            ];
+          }),
+      );
+    } catch (e) {
+      return null;
+    }
+  }
+  function _wbSameAsCloud(str) {
+    if (_cloudWbStr === null || typeof str !== "string") return false;
+    if (str === _cloudWbStr) return true;
+    if (str.length !== _cloudWbStr.length) return false; // 內容一樣 → 長度一定一樣
+    if (_cloudWbCanon === null) _cloudWbCanon = _wbCanon(_cloudWbStr) || "";
+    var c = _wbCanon(str);
+    return !!c && c === _cloudWbCanon;
+  }
+  // (e) 通用版:每個項目記一個「雲端現在那一份」的指紋 (長度 + 雜湊)。
+  //   本機要推的內容跟它一模一樣 → 不用推。
+  //   筆記本 / 考試紀錄從雲端拉回來時,練習本會把「合併後」的結果寫回本機,那一下以前會被當成
+  //   「本機改了」→ 整本筆記又推回雲端 → 對面再拉、再推…… (實測:手機光做題,平板就把整本筆記重抓)
+  var _cloudSig = {};
+  function _sig(str) {
+    if (typeof str !== "string") return "";
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return str.length + ":" + h;
+  }
+  function _noteCloud(sk, str) {
+    if (typeof str !== "string") return;
+    _cloudSig[sk] = _sig(str);
+    if (sk === "wrongbook_state") _noteCloudWb(str);
+  }
+  function _noteCloudAll(obj) {
+    if (!obj) return;
+    SYNC_KEYS.forEach(function (sk) {
+      if (typeof obj[sk] === "string") _noteCloud(sk, obj[sk]);
+    });
+  }
+  function _sameAsCloud(sk, str) {
+    if (typeof str !== "string") return false;
+    if (sk === "wrongbook_state") return _wbSameAsCloud(str);
+    return !!_cloudSig[sk] && _cloudSig[sk] === _sig(str);
+  }
+  function _wbWithCount(s, cnt) {
+    var o = {};
+    Object.keys(s).forEach(function (k) {
+      o[k] = s[k];
+    });
+    o.count = cnt;
+    return o;
+  }
+  /** 逐題合併 (規則跟練習本的 applyRemoteWrongbook 一樣)。fromRemote = 從雲端那份補進來幾題 */
+  function _mergeWb(local, remote) {
+    var merged = {};
+    var fromRemote = 0;
+    Object.keys(local).forEach(function (qid) {
+      merged[qid] = local[qid];
+    });
+    Object.keys(remote).forEach(function (qid) {
+      var r = remote[qid] || {};
+      var m = merged[qid];
+      if (!m) {
+        merged[qid] = r;
+        fromRemote++;
+        return;
+      }
+      var mTs = m.updatedAt || 0;
+      var rTs = r.updatedAt || 0;
+      var cnt = Math.max(m.count || 0, r.count || 0);
+      if (mTs > 0 && rTs > 0) {
+        if (rTs > mTs) {
+          merged[qid] = _wbWithCount(r, cnt);
+          fromRemote++;
+        } else if (cnt !== (m.count || 0)) {
+          merged[qid] = _wbWithCount(m, cnt);
+          fromRemote++;
+        }
+        return;
+      }
+      if (mTs > 0 && rTs === 0) return;
+      if (rTs > 0 && mTs === 0) {
+        merged[qid] = r;
+        fromRemote++;
+        return;
+      }
+      var mHas = m.status && m.status !== "none";
+      var rHas = r.status && r.status !== "none";
+      if (!mHas && rHas) {
+        merged[qid] = r;
+        fromRemote++;
+        return;
+      }
+      if (mHas && !rHas) return;
+      var both = _wbWithCount(m, cnt);
+      Object.keys(r).forEach(function (k) {
+        if (k !== "count") both[k] = r[k];
+      });
+      if (JSON.stringify(both) !== JSON.stringify(m)) fromRemote++;
+      merged[qid] = both;
+    });
+    return { merged: merged, fromRemote: fromRemote };
+  }
+  /** 把別台的做題進度補到這台 (畫面 + 本機存檔)。練習本頁有 bridge 就交給它 (會順便寫 IDB、更新畫面) */
+  function _applyRemoteWb(remoteStr) {
+    try {
+      if (
+        window._wrongbookIdbBridge &&
+        window._wrongbookIdbBridge.applyRemoteWrongbook
+      ) {
+        window._wrongbookIdbBridge.applyRemoteWrongbook(remoteStr);
+        return;
+      }
+      // 沒有練習本的頁面 (首頁…):跟本機那份逐題合併後寫回
+      var cur = localStorage.getItem(_userId + "_wrongbook_state");
+      var m = _mergeWb(_wbParse(cur) || {}, _wbParse(remoteStr) || {});
+      var was = _syncing;
+      _syncing = true;
+      try {
+        localStorage.setItem(
+          _userId + "_wrongbook_state",
+          JSON.stringify(m.merged),
+        );
+      } catch (e) {}
+      _syncing = was;
+    } catch (e) {}
+  }
+  /**
+   * (a) 推做題進度之前:別台有沒有改過?有 → 抓下來逐題合併,回傳合併後的字串;沒有 → 原樣回傳。
+   *   平常只多讀一個數字 (_kts/wrongbook_state);只有別台真的改過才下載它那份。
+   */
+  function _reconcileWb(localStr) {
+    if (!_db || !_userId || typeof localStr !== "string")
+      return Promise.resolve(localStr);
+    return userRef()
+      .child("_kts")
+      .child("wrongbook_state")
+      .once("value")
+      .then(function (ks) {
+        var rk = Number(ks.val()) || 0;
+        var lk = _localKts();
+        var mine = Number(lk.wrongbook_state) || 0;
+        // 雲端沒記這個項目的時間戳 → 只有「這台也從來沒對過」才需要抓 (全新裝置 / 老帳號)
+        if (rk ? rk <= mine : "wrongbook_state" in lk) return null;
+        return userRef()
+          .child("wrongbook_state")
+          .once("value")
+          .then(function (snap) {
+            return { rk: rk, val: snap.val() };
+          });
+      })
+      .then(function (res) {
+        if (!res) return localStr;
+        if (res.rk) _bumpLocalKts(["wrongbook_state"], res.rk); // 這一版已經對過了
+        var remoteStr = res.val;
+        if (!remoteStr || typeof remoteStr !== "string") return localStr;
+        _noteCloudWb(remoteStr);
+        var remote = _wbParse(remoteStr);
+        if (!remote) return localStr;
+        var m = _mergeWb(_wbParse(localStr) || {}, remote);
+        if (!m.fromRemote) return localStr; // 別台沒有這台不知道的東西
+        console.log(
+          "[Sync] 🔀 做題進度:雲端有別台的新進度 " +
+            m.fromRemote +
+            " 題,合併後再推",
+        );
+        _applyRemoteWb(remoteStr);
+        return JSON.stringify(m.merged);
+      })
+      .catch(function (e) {
+        console.warn("[Sync] 做題進度合併失敗,照原樣推", e && e.message);
+        return localStr;
+      });
+  }
+
   function pushToFirebase(force) {
     if (!_db || !_userId) return Promise.resolve();
     if (identityMismatch("pushAll")) return Promise.resolve();
     var payload = { _ts: Date.now() };
+    _noteOwnTs(payload._ts);
     var oldPayload = {};
     var IDB_KEYS = ["notebook", "examHistory", "wrongbook_state"];
     // 先把可以從 localStorage 拿的都拿了
@@ -499,6 +743,14 @@
     _syncing = true;
     return Promise.all([notebookPromise, examHistPromise, wrongbookPromise])
       .then(function () {
+        // v718(a):做題進度推之前先跟雲端對一次 (「強制推送」是使用者明說要蓋掉,不對)
+        if (force || typeof payload.wrongbook_state !== "string") return;
+        return _reconcileWb(payload.wrongbook_state).then(function (wb) {
+          payload.wrongbook_state = wb;
+          oldPayload.wrongbook_state = wb;
+        });
+      })
+      .then(function () {
         // v371: stale-device guard — 章節數暴跌就拒絕 push (force=true 略過，給「強制推送」用)
         if (
           !force &&
@@ -533,6 +785,10 @@
           userRef().update(_stampKts(payload)),
           userDataRef().update(oldPayload),
         ]);
+      })
+      .then(function () {
+        // v718(e):推成功 → 記住雲端現在就是這幾份
+        _noteCloudAll(payload);
       })
       .catch(function (err) {
         console.error("[Sync] push error:", err);
@@ -571,6 +827,7 @@
     });
     return Promise.all(jobs).then(function (snaps) {
       var result = {};
+      result._asked = want.slice(); // v718:問過但雲端沒有的項目也要記,不然每次都重問 (見 _adoptKts)
       result._ts = snaps[0].val() || 0;
       result._meta = snaps[1].val() || null; // v602: 讓 syncOnLoad 看得到 wipe_ts
       var missing = [];
@@ -602,12 +859,18 @@
     ]).then(function (r) {
       var remoteTs = r[0].val() || 0;
       var remoteKts = r[1].val();
-      var localTs = parseInt(localStorage.getItem(_userId + "__ts") || "0") || 0;
+      var localTs =
+        parseInt(localStorage.getItem(_userId + "__ts") || "0") || 0;
       var local = _localKts();
       // (a) 老帳號沒有 _kts  (b) 這台第一次同步 → 兩種都全抓
-      if (!remoteKts || typeof remoteKts !== "object" || !Object.keys(local).length)
+      if (
+        !remoteKts ||
+        typeof remoteKts !== "object" ||
+        !Object.keys(local).length
+      )
         return _readKeys().then(function (res) {
-          res._kts = remoteKts && typeof remoteKts === "object" ? remoteKts : null;
+          res._kts =
+            remoteKts && typeof remoteKts === "object" ? remoteKts : null;
           return res;
         });
       var changed = SYNC_KEYS.filter(function (sk) {
@@ -666,14 +929,22 @@
         var req = indexedDB.open(IDB_NAME, 1);
         req.onupgradeneeded = function (e) {
           var db = e.target.result;
-          if (!db.objectStoreNames.contains(IDB_STORE)) db.createObjectStore(IDB_STORE);
+          if (!db.objectStoreNames.contains(IDB_STORE))
+            db.createObjectStore(IDB_STORE);
         };
         req.onsuccess = function () {
           var db = req.result;
           try {
             var tx = db.transaction(IDB_STORE, "readwrite");
             var st = tx.objectStore(IDB_STORE);
-            ["notebook", "examHistory", "wrongbook_state", "notebook_pending", "wrongbook_lastpos", "opt_marks"].forEach(function (sk) {
+            [
+              "notebook",
+              "examHistory",
+              "wrongbook_state",
+              "notebook_pending",
+              "wrongbook_lastpos",
+              "opt_marks",
+            ].forEach(function (sk) {
               try {
                 st.delete(uid + "_" + sk);
               } catch (e) {}
@@ -723,8 +994,13 @@
       .then(function (remote) {
         // v601: 先看有沒有遠端清除標記
         try {
-          var wipeTs = remote && remote._meta && remote._meta.wipe_ts ? remote._meta.wipe_ts : 0;
-          var wipedAt = parseInt(localStorage.getItem(_userId + "__wiped") || "0");
+          var wipeTs =
+            remote && remote._meta && remote._meta.wipe_ts
+              ? remote._meta.wipe_ts
+              : 0;
+          var wipedAt = parseInt(
+            localStorage.getItem(_userId + "__wiped") || "0",
+          );
           if (wipeTs && wipeTs > wipedAt) {
             console.warn("[Sync] 遠端要求清除本機舊資料", _userId, wipeTs);
             localStorage.setItem(_userId + "__wiped", String(wipeTs));
@@ -740,8 +1016,10 @@
         } catch (e) {}
         var remoteTs = remote._ts || 0;
         var localTs = parseInt(localStorage.getItem(_userId + "__ts") || "0");
+        _noteOwnTs(remoteTs); // v718(c):開站時已經對過這一版 → 等一下監聽收到同一個時間戳不用再對
 
         if (remoteTs > localTs) {
+          _noteCloudAll(remote); // v718(e)
           SYNC_KEYS.forEach(function (sk) {
             if (remote[sk] !== undefined) {
               // 🛡 v283/v285:notebook 跟 examHistory 改寫進 IDB(localStorage 可能撞 quota),其他維持
@@ -765,10 +1043,11 @@
                 window._wrongbookIdbBridge &&
                 window._wrongbookIdbBridge.applyRemoteWrongbook
               ) {
+                // v718:這裡以前還會把「雲端那份原封不動」再寫一次進本機 —— 拿掉。
+                //   練習本每 2 秒會把本機那份讀回畫面;bridge 合併後的版本要等 IDB 寫完才進本機,
+                //   中間這段空檔畫面拿到的是「只有別台那幾題」→ 這台自己做的題目消失,
+                //   這時再存一次就永久不見 (實測:存檔慢的手機必中)。合併後的版本 bridge 自己會寫。
                 window._wrongbookIdbBridge.applyRemoteWrongbook(remote[sk]);
-                try {
-                  localStorage.setItem(_userId + "_" + sk, remote[sk]);
-                } catch (e) {}
               } else {
                 try {
                   localStorage.setItem(_userId + "_" + sk, remote[sk]);
@@ -820,12 +1099,26 @@
       var source = val;
       var remoteTs = val._ts || 0;
 
+      _noteOwnTs(val._ts); // v718(c):這一版處理過了
       // If no _ts, it's from old data/ path — treat as new
       if (!remoteTs) remoteTs = Date.now();
 
       var localTs = parseInt(localStorage.getItem(_userId + "__ts") || "0");
-      if (remoteTs <= localTs) return;
+      if (remoteTs <= localTs) {
+        // v718(b):這台時間比較新 → 其他項目照舊不蓋 (它們是「新的蓋舊的」),
+        //   但做題進度是逐題比時間的合併,拿到了就一定要併進來,不可以整包丟掉。
+        //   (切回分頁的瞬間存了一次「做到第幾題」→ 本機時間變最新 → 剛拉回來的別台進度被丟掉,
+        //    就是使用者回報「手機和平板沒同步」的那一步)
+        if (typeof source.wrongbook_state === "string") {
+          _noteCloudWb(source.wrongbook_state);
+          var rkWb = source._kts && Number(source._kts.wrongbook_state);
+          if (rkWb) _bumpLocalKts(["wrongbook_state"], rkWb);
+          _applyRemoteWb(source.wrongbook_state);
+        }
+        return;
+      }
 
+      _noteCloudAll(source); // v718(e)
       _syncing = true;
       SYNC_KEYS.forEach(function (sk) {
         if (source[sk] !== undefined && source[sk] !== null) {
@@ -850,10 +1143,8 @@
             window._wrongbookIdbBridge &&
             window._wrongbookIdbBridge.applyRemoteWrongbook
           ) {
+            // v718:不再把雲端那份原封不動寫進本機 (理由同 syncOnLoad 那一段:會洗掉這台自己的進度)
             window._wrongbookIdbBridge.applyRemoteWrongbook(source[sk]);
-            try {
-              localStorage.setItem(_userId + "_" + sk, source[sk]);
-            } catch (e) {}
           } else {
             try {
               localStorage.setItem(_userId + "_" + sk, source[sk]);
@@ -880,22 +1171,53 @@
     //   改成:分頁在背景就先記著「雲端有新的」,等使用者真的切回來再拉一次。
     //   中間雲端改了幾十次都只算一次,因為拉的時候本來就是拉最新的。
     var _pendingPull = "";
+    var _pendingWb = false; // v718(c):背景時別台推了東西、但這台時間比較新 → 切回來只對做題進度
     function _flushPendingPull() {
+      if (_pendingWb && !_pendingPull && _pageVisible()) {
+        _pendingWb = false;
+        _pullWbOnly();
+      }
       if (!_pendingPull) return;
       var why = _pendingPull;
       _pendingPull = "";
+      _pendingWb = false; // 整包拉的時候做題進度會一起對
       _pullFull(why);
+    }
+    // v718(c):只對做題進度 —— 讀一個數字,別台真的改過才下載它那份並逐題合併
+    function _pullWbOnly() {
+      if (!_db || !_userId) return;
+      if (!_pageVisible()) {
+        _pendingWb = true;
+        return;
+      }
+      var cur = null;
+      try {
+        cur = localStorage.getItem(_userId + "_wrongbook_state");
+      } catch (e) {}
+      _reconcileWb(cur || "{}");
     }
     function _pageVisible() {
       try {
-        return typeof document === "undefined" || document.visibilityState !== "hidden";
+        return (
+          typeof document === "undefined" ||
+          document.visibilityState !== "hidden"
+        );
       } catch (e) {
         return true;
       }
     }
 
+    var _pullRetry = null;
     function _pullFull(reason) {
-      if (_syncing) return;
+      if (_syncing) {
+        // v718:這台剛好正在寫雲端 → 以前直接放棄這次通知 (之後沒人再提醒);改成等一下再試一次
+        if (!_pullRetry)
+          _pullRetry = setTimeout(function () {
+            _pullRetry = null;
+            _pullFull(reason);
+          }, 900);
+        return;
+      }
       if (!_pageVisible()) {
         // 沒在看 → 先記著,切回來再拉 (不要更新本機時間戳,不然就永遠不拉了)
         _pendingPull = reason;
@@ -961,13 +1283,18 @@
             .catch(function () {});
           return;
         }
-        if (remoteTs <= _localTs()) return; // 本機已經是最新 → 完全不用下載
+        if (remoteTs <= _localTs()) {
+          // 本機已經是最新 → 不用下載整包。
+          // v718(c):但如果這個時間戳不是這台自己寫的 (= 別台剛推了東西,只是這台時間比較新),
+          //   做題進度至少要對一次,不然別台的進度會一直看不到。
+          if (!_ownTs[remoteTs]) _pullWbOnly();
+          return;
+        }
         _pullFull("雲端有新資料");
       });
     _listeners.push(function () {
       userRef().child("_ts").off("value", unsubTs);
     });
-
   }
 
   function stopListening() {
@@ -996,8 +1323,17 @@
     return key.indexOf(prefix) === 0 ? key.slice(prefix.length) : "";
   }
 
-  function markDirty(sk) {
+  function markDirty(sk, val) {
     if (!sk || !_db || !_userId) return;
+    // v718(e):內容跟雲端一模一樣 (剛從雲端拉回來合併的、或剛推成功的) → 沒有東西要推。
+    //   以前這裡照推,對面收到又合併、又推回來 → 兩台都開著就互相對推停不下來。
+    try {
+      var cur =
+        typeof val === "string"
+          ? val
+          : localStorage.getItem(_userId + "_" + sk);
+      if (_sameAsCloud(sk, cur)) return;
+    } catch (e) {}
     _dirtyKeys[sk] = true;
     if (!_dirtySince) _dirtySince = Date.now();
     localStorage.setItem(_userId + "__ts", String(Date.now()));
@@ -1009,7 +1345,8 @@
     }, wait);
   }
 
-  function flushDirty() {
+  /** urgent = 頁面要關了 / 切到背景:不能等,立刻同步送出 (不先跟雲端對做題進度) */
+  function flushDirty(urgent) {
     if (_flushTimer) {
       clearTimeout(_flushTimer);
       _flushTimer = null;
@@ -1024,35 +1361,51 @@
     keys.forEach(function (sk) {
       var val = localStorage.getItem(_userId + "_" + sk);
       if (val === null) return;
+      // v718(e):剛剛已經推過一模一樣的 (例如答完題 0.4 秒那次) → 這次不用再整包送一遍
+      if (_sameAsCloud(sk, val)) return;
       update[sk] = val;
       oldUpdate[sk] = val;
     });
     if (!Object.keys(update).length) return Promise.resolve();
-    var ts = Date.now();
-    update._ts = ts;
-    _syncing = true;
-    _stampLocalTs(ts);
-    return Promise.all([
-      userRef().update(_stampKts(update)),
-      userDataRef().update(oldUpdate),
-    ])
-      .catch(function (err) {
-        console.error("[Sync] 批次上傳失敗:", err);
-        // 失敗的 key 放回去,下次再試
-        keys.forEach(function (sk) {
-          _dirtyKeys[sk] = true;
+    function send() {
+      var ts = Date.now();
+      update._ts = ts;
+      _syncing = true;
+      _stampLocalTs(ts);
+      _noteOwnTs(ts);
+      return Promise.all([
+        userRef().update(_stampKts(update)),
+        userDataRef().update(oldUpdate),
+      ])
+        .then(function () {
+          _noteCloudAll(update);
+        })
+        .catch(function (err) {
+          console.error("[Sync] 批次上傳失敗:", err);
+          // 失敗的 key 放回去,下次再試
+          keys.forEach(function (sk) {
+            _dirtyKeys[sk] = true;
+          });
+        })
+        .finally(function () {
+          _syncing = false;
         });
-      })
-      .finally(function () {
-        _syncing = false;
-      });
+    }
+    // v718(a):做題進度推之前先跟雲端對一次。頁面要關了就不對 (多等一趟網路,東西可能送不出去)
+    if (urgent === true || typeof update.wrongbook_state !== "string")
+      return send();
+    return _reconcileWb(update.wrongbook_state).then(function (wb) {
+      update.wrongbook_state = wb;
+      oldUpdate.wrongbook_state = wb;
+      return send();
+    });
   }
 
   function onLocalChange(e) {
     if (_syncing || !_db || !_userId) return;
     if (!e.key || !isSyncKey(e.key)) return;
     var sk = _skFromKey(e.key);
-    if (sk) markDirty(sk);
+    if (sk) markDirty(sk, e.newValue);
     else {
       localStorage.setItem(_userId + "__ts", String(Date.now()));
       pushToFirebase();
@@ -1072,7 +1425,7 @@
     }, 3000);
     // 關掉分頁 / 切到背景 → 把還沒送出去的立刻送出
     var flushNow = function () {
-      if (Object.keys(_dirtyKeys).length) flushDirty();
+      if (Object.keys(_dirtyKeys).length) flushDirty(true);
     };
     window.addEventListener("pagehide", flushNow);
     window.addEventListener("beforeunload", flushNow);
@@ -1089,6 +1442,7 @@
     _syncing = true;
     return readRemote()
       .then(function (remote) {
+        _noteCloudAll(remote); // v718(e):拉回來的就是雲端那一份,不用再推回去
         var applied = 0;
         SYNC_KEYS.forEach(function (sk) {
           if (remote[sk] !== undefined) {
@@ -1192,6 +1546,12 @@
         return Promise.resolve();
       }
       _userId = userId;
+      // v718:這些是「上一個帳號」的雲端指紋 / 已對過的版本,換人就清掉
+      _cloudSig = {};
+      _cloudWbStr = null;
+      _cloudWbCanon = null;
+      _ownTs = {};
+      _ownTsList = [];
       if (_db && _userId) {
         return syncOnLoad().then(function () {
           startListening();
@@ -1206,29 +1566,43 @@
     pushOne: function (sk, payload) {
       if (!_db || !_userId) return Promise.resolve();
       if (identityMismatch("pushOne " + sk)) return Promise.resolve();
-      var update = {};
-      update[sk] = payload;
-      var ts = Date.now();
-      update._ts = ts;
-      var oldUpdate = {};
-      oldUpdate[sk] = payload;
-      _syncing = true;
-      // v667: 送出前就把本機時間戳對齊 (以前完全沒更新 → 下次開網頁又把整包重抓一次)
-      _stampLocalTs(ts);
-      // 2026-09-15 HUA:「各個用戶的累積做題後台有真的如實寫進去嗎?」
-      //   後台索引以前只算牙醫二階;樹枝的做題數由這裡順手寫進自己那一格 (users/__admin_index/<uid>/x/<站>)。
-      //   規則:那一格只有本人寫得到。Worker 不用去讀每一科 (單次 50 個請求會爆)。
-      if (sk === "daily_log") _writeIndexDaily(payload, ts);
-      return Promise.all([
-        userRef().update(update),
-        userDataRef().update(oldUpdate),
-      ])
-        .catch(function (err) {
-          console.error("[Sync] pushOne " + sk + " error:", err);
-        })
-        .finally(function () {
-          _syncing = false;
-        });
+      var isWb = sk === "wrongbook_state" && typeof payload === "string";
+      // v718(e):跟雲端一模一樣就不用推
+      if (isWb && _wbSameAsCloud(payload)) return Promise.resolve();
+      function send(val) {
+        var update = {};
+        update[sk] = val;
+        var ts = Date.now();
+        update._ts = ts;
+        var oldUpdate = {};
+        oldUpdate[sk] = val;
+        _syncing = true;
+        // v667: 送出前就把本機時間戳對齊 (以前完全沒更新 → 下次開網頁又把整包重抓一次)
+        _stampLocalTs(ts);
+        _noteOwnTs(ts);
+        // 2026-09-15 HUA:「各個用戶的累積做題後台有真的如實寫進去嗎?」
+        //   後台索引以前只算牙醫二階;樹枝的做題數由這裡順手寫進自己那一格 (users/__admin_index/<uid>/x/<站>)。
+        //   規則:那一格只有本人寫得到。Worker 不用去讀每一科 (單次 50 個請求會爆)。
+        if (sk === "daily_log") _writeIndexDaily(val, ts);
+        return Promise.all([
+          // v718(d):這裡以前沒蓋 _kts → 對面裝置分不出是哪個項目變了,只好 19 個全抓 (含整本筆記)
+          userRef().update(_stampKts(update)),
+          userDataRef().update(oldUpdate),
+        ])
+          .then(function () {
+            _noteCloud(sk, val);
+          })
+          .catch(function (err) {
+            console.error("[Sync] pushOne " + sk + " error:", err);
+          })
+          .finally(function () {
+            _syncing = false;
+          });
+      }
+      // 其他項目照舊「立刻同步送出」(離開頁面時存的做題位置靠這個);
+      // v718(a):做題進度先跟雲端對一次,別台改過就逐題合併後再推
+      if (!isWb) return send(payload);
+      return _reconcileWb(payload).then(send);
     },
 
     forcePull: forcePullFromCloud,

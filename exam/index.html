@@ -6498,8 +6498,8 @@
       rel="stylesheet"
       href="https://cdn.jsdelivr.net/npm/lxgw-wenkai-tc-webfont@1.1.0/style.css"
     />
-      <script src="../skin.js?v=v717"></script>
-    <link rel="stylesheet" href="../skin.css?v=v717" />
+      <script src="../skin.js?v=v718"></script>
+    <link rel="stylesheet" href="../skin.css?v=v718" />
   </head>
   <body>
     <!-- HEADER -->
@@ -9430,7 +9430,7 @@
         } catch (e) {}
         if (!codes || !codes.length) codes = ["ya3", "ya4", "ya5", "ya6"];
         for (var i = 0; i < codes.length; i++)
-          document.write('<script src="q-' + codes[i] + '.js?v=v717"><\/script>');
+          document.write('<script src="q-' + codes[i] + '.js?v=v718"><\/script>');
       })();
     </script>
     <script>
@@ -12653,6 +12653,11 @@
       // v423:Mac Safari 滑動上一頁/切 tab/關 page 都會觸發以下事件，確保 lastPos 一定有寫
       ["visibilitychange", "pagehide", "beforeunload"].forEach((ev) => {
         window.addEventListener(ev, () => {
+          // v718:只在「離開」時存。切「回來」也存的話 —— 這台會把自己標成最新,
+          //   (1) 剛要拉回來的別台進度被當成舊的丟掉 (使用者回報:手機和平板做題進度沒同步)
+          //   (2) 這台很久以前的「做到第幾題」蓋掉別台剛存的
+          if (ev === "visibilitychange" && document.visibilityState !== "hidden")
+            return;
           try {
             if (practiceList && practiceList.length) saveLastPos();
             else if (
@@ -17247,12 +17252,13 @@ ${markBtn("learning", "❓", "一知半解", "#fef9c3", "#eab308")}
             });
           });
           qState = merged;
-          const payload2 = JSON.stringify(qState);
+          // v718:合併完「立刻」寫本機 (跟平常答題存檔走同一支),不要等 IDB 寫完才寫。
+          //   以前是先等 IDB (慢的手機要一兩秒) 才把合併結果寫進本機 —— 這段空檔裡:
+          //   (1) 本機那份還是舊的/別台的,每 2 秒的回讀會把畫面換成它 → 這台自己做的題目消失
+          //   (2) 使用者剛好又答了一題,等 IDB 寫完,這裡拿「等之前」的舊內容蓋回去 → 剛答的那題不見
+          //   _saveQState 會用「現在」的 qState 同步寫本機,IDB 排進同一個寫入佇列 (順序不會亂)。
           try {
-            await _idbSet(uKey("wrongbook_state"), payload2);
-          } catch (e) {}
-          try {
-            localStorage.setItem(uKey("wrongbook_state"), payload2);
+            await _saveQState();
           } catch (e) {}
           try {
             if (typeof updateHomeStats === "function") updateHomeStats();
@@ -30844,15 +30850,15 @@ ${markBtn("learning", "❓", "一知半解", "#fef9c3", "#eab308")}
     </script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
-    <script src="../visitor-log.js?v=v717"></script>
+    <script src="../visitor-log.js?v=v718"></script>
     <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
-    <script src="../sync.js?v=v717"></script>
-    <script src="comment-system.js?v=v717"></script>
-    <script src="../auth.js?v=v717"></script>
-    <script src="../keysync.js?v=v717"></script>
-    <script src="../migration.js?v=v717"></script>
-    <script src="../subscription.js?v=v717"></script>
-    <script src="../device-guard.js?v=v717"></script>
+    <script src="../sync.js?v=v718"></script>
+    <script src="comment-system.js?v=v718"></script>
+    <script src="../auth.js?v=v718"></script>
+    <script src="../keysync.js?v=v718"></script>
+    <script src="../migration.js?v=v718"></script>
+    <script src="../subscription.js?v=v718"></script>
+    <script src="../device-guard.js?v=v718"></script>
     <script>
       if (typeof DentalSync !== "undefined") {
         // v413:等 loadState 從 IDB hydrate 完才 init sync,不然 sync 拉 remote 寫進 qState 後會被 loadState 用 IDB 舊版蓋掉
@@ -31361,7 +31367,7 @@ ${markBtn("learning", "❓", "一知半解", "#fef9c3", "#eab308")}
       © 2026 ezpass 牙醫二階國考互動筆記 · <strong>版權所有翻印必究</strong> ·
       未經授權禁止轉載、複製、爬取內容
     </footer>
-      <script src="../tour.js?v=v717" defer></script>
-    <script src="../update.js?v=v717" defer></script>
+      <script src="../tour.js?v=v718" defer></script>
+    <script src="../update.js?v=v718" defer></script>
 </body>
 </html>
